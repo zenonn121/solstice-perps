@@ -93,6 +93,51 @@ describe("order chunk splitting and dust", () => {
     assert.ok(planned.every((o) => o.reduceOnly === true && o.side === "sell"));
   });
 
+  it("sends every chunk for a target in one plan", () => {
+    const planned = planRebalanceOrders({
+      symbol: "BTC-PERP.HYPERLIQUID",
+      currentQty: 0,
+      targetNotional: 90_000,
+      price: 50_000,
+      equity: 100_000,
+      instrument: btc,
+      minTradeNotional: 1000,
+    });
+    assert.ok(planned.length >= 4);
+    for (const order of planned) assert.ok(order.notional <= 20_000 + 1);
+  });
+
+  it("allows a full close below the $1,000 dust floor", () => {
+    const planned = planRebalanceOrders({
+      symbol: "BTC-PERP.HYPERLIQUID",
+      currentQty: 0.01,
+      targetNotional: 0,
+      price: 50_000,
+      equity: 100_000,
+      instrument: btc,
+    });
+    assert.ok(planned.length >= 1);
+    assert.ok(planned.every((o) => o.reduceOnly));
+  });
+
+  it("builds a protective stop with position_effect close", () => {
+    const body = toVenueOrder(
+      {
+        symbol: "BTC-PERP.HYPERLIQUID",
+        side: "sell",
+        qty: 0.2,
+        reduceOnly: true,
+        type: "stop",
+        stopPrice: 49000,
+      },
+      { clientOrderId: "mf1.abcd1234.11", catalog },
+    );
+    assert.equal(body.type, "stop");
+    assert.equal(body.position_effect, "close");
+    assert.equal(body.stop_price, "49000");
+    assert.equal(body.client_order_id, "mf1.abcd1234.11");
+  });
+
   it("venue body uses position_effect close for reduce-only and omits unknown fields", () => {
     const body = toVenueOrder(
       { symbol: "ETH-PERP.HYPERLIQUID", side: "sell", qty: 1.25, reduceOnly: true },

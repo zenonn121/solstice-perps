@@ -42,6 +42,7 @@ export function parseCandles(payload) {
   return payload
     .map((row) => ({
       t: toNumber(row.t ?? row.T),
+      T: toNumber(row.T ?? row.t),
       o: toNumber(row.o),
       h: toNumber(row.h),
       l: toNumber(row.l),
@@ -50,6 +51,21 @@ export function parseCandles(payload) {
     }))
     .filter((row) => row.c > 0)
     .sort((a, b) => a.t - b.t);
+}
+
+export function intervalMs(interval) {
+  if (interval === "15m") return 15 * 60 * 1000;
+  if (interval === "1h") return 60 * 60 * 1000;
+  return 60 * 60 * 1000;
+}
+
+/** Drop the still-forming candle so momentum uses closed bars only. */
+export function closedCandles(candles, now = Date.now(), interval = "1h") {
+  const step = intervalMs(interval);
+  return (candles || []).filter((row) => {
+    const closeAt = row.T > row.t ? row.T : row.t + step - 1;
+    return closeAt < now;
+  });
 }
 
 export function closesFromCandles(candles) {
@@ -70,13 +86,11 @@ export function historyFromQuotes(series, now = Date.now()) {
 function sampleCloses(rows, stepMs, now, maxPoints) {
   const closes = [];
   let idx = 0;
-  const start = now - stepMs * maxPoints;
-  for (let t = start; t <= now; t += stepMs) {
+  const lastClosed = Math.floor(now / stepMs) * stepMs;
+  const start = lastClosed - stepMs * maxPoints;
+  for (let t = start; t < lastClosed; t += stepMs) {
     while (idx + 1 < rows.length && rows[idx + 1].t <= t) idx += 1;
     if (rows[idx] && rows[idx].t <= t) closes.push(rows[idx].px);
-  }
-  if (rows.length && (closes.length === 0 || closes.at(-1) !== rows.at(-1).px)) {
-    closes.push(rows.at(-1).px);
   }
   return closes;
 }
@@ -114,8 +128,8 @@ export async function fetchHyperliquidMarket({ fetchImpl, sleepImpl, now = Date.
           { fetchImpl, sleepImpl },
         ),
       ]);
-      candles1h[symbol] = parseCandles(c1h);
-      candles15m[symbol] = parseCandles(c15);
+      candles1h[symbol] = closedCandles(parseCandles(c1h), now, "1h");
+      candles15m[symbol] = closedCandles(parseCandles(c15), now, "15m");
     }),
   );
   return { quotes, candles1h, candles15m, source: "hyperliquid" };
@@ -135,8 +149,12 @@ export function mergeMarketSnapshot({
     const mark = pq?.mark || hl?.mark || 0;
     if (mark > 0 && state) appendQuoteHistory(state, symbol, mark, now);
 
-    let closes1h = hyperliquid?.candles1h?.[symbol] ? closesFromCandles(hyperliquid.candles1h[symbol]) : [];
-    let closes15m = hyperliquid?.candles15m?.[symbol] ? closesFromCandles(hyperliquid.candles15m[symbol]) : [];
+    let closes1h = hyperliquid?.candles1h?.[symbol]
+      ? closesFromCandles(closedCandles(hyperliquid.candles1h[symbol], now, "1h"))
+      : [];
+    let closes15m = hyperliquid?.candles15m?.[symbol]
+      ? closesFromCandles(closedCandles(hyperliquid.candles15m[symbol], now, "15m"))
+      : [];
     let source = hl ? "hyperliquid" : pq ? "predicted" : "none";
 
     if (closes1h.length < 24) {
@@ -156,7 +174,7 @@ export function mergeMarketSnapshot({
       bid: pq?.bid || hl?.mid || liveMark,
       ask: pq?.ask || hl?.mid || liveMark,
       funding: hl?.funding ?? 0,
-      change24h: hl?.change24h ?? inferChange24h(closes1h, liveMark),
+      change24h: inferChange24h(closes1h, closes1h.at(-1) || liveMark) || hl?.change24h || 0,
       prevDayPx: hl?.prevDayPx || 0,
       closes1h,
       closes15m,

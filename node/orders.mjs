@@ -5,6 +5,7 @@ import {
   formatDecimal,
   quantizeDown,
   qtyToString,
+  roundHyperliquidPrice,
   toNumber,
 } from "./decimal.mjs";
 
@@ -123,6 +124,7 @@ export function buildReduceOnlyChunks({
   instrument,
   equity,
   maxOrderFrac = RISK.maxOrderFrac,
+  allowDust = false,
 }) {
   const held = toNumber(positionQty);
   if (held === 0) return [];
@@ -145,6 +147,9 @@ export function buildReduceOnlyChunks({
     if (maxQty > 0 && remaining - maxQty > minQty) qty = maxQty;
     qty = Math.min(qty, remaining, Math.abs(held));
     if (qty <= 0) break;
+    if (!allowDust && qty * px < RISK.minTradeNotional && remaining - qty > 0) {
+      break;
+    }
     chunks.push({
       symbol,
       side,
@@ -191,8 +196,17 @@ export function toVenueOrder(intent, { clientOrderId, catalog }) {
   } else {
     body.position_effect = "open";
   }
-  if (intent.limitPrice) {
-    body.limit_price = formatDecimal(intent.limitPrice, 8);
+  if (intent.stopPrice) {
+    body.type = "stop";
+    body.stop_price = formatDecimal(
+      roundHyperliquidPrice(intent.stopPrice, inst.price_increment),
+      8,
+    );
+  } else if (intent.limitPrice) {
+    body.limit_price = formatDecimal(
+      roundHyperliquidPrice(intent.limitPrice, inst.price_increment),
+      8,
+    );
     body.type = "limit";
   }
   return body;
@@ -231,9 +245,10 @@ export function planRebalanceOrders({
         instrument,
         equity,
         maxOrderFrac,
+        allowDust: true,
       }),
     );
-    if (flattening) return orders;
+    if (flattening) return orders.map((o) => ({ ...o, urgent: true, fullClose: true }));
     // Open the new side only after the close; caller should send close first and wait if needed.
     orders.push(
       ...splitOpenOrder({
@@ -251,7 +266,8 @@ export function planRebalanceOrders({
   }
 
   const deltaNotional = target - currentNotional;
-  if (Math.abs(deltaNotional) < minTradeNotional && currentSign === targetSign) return orders;
+  const fullClose = targetSign === 0 && currentSign !== 0;
+  if (!fullClose && Math.abs(deltaNotional) < minTradeNotional && currentSign === targetSign) return orders;
 
   const reducing =
     currentSign !== 0 &&
@@ -259,19 +275,22 @@ export function planRebalanceOrders({
 
   if (reducing) {
     const closeNotional = Math.min(Math.abs(deltaNotional), Math.abs(currentNotional));
+    const closingAll = closeNotional + 1e-9 >= Math.abs(currentNotional);
+    if (!closingAll && closeNotional < minTradeNotional) return orders;
     const closeQty = closeNotional / px;
     orders.push(
       ...buildReduceOnlyChunks({
         symbol,
         positionQty: held,
-        closeQty,
+        closeQty: closingAll ? Math.abs(held) : closeQty,
         price: px,
         instrument,
         equity,
         maxOrderFrac,
+        allowDust: closingAll,
       }),
     );
-    return orders;
+    return orders.map((o) => ({ ...o, urgent: true, fullClose: closingAll }));
   }
 
   orders.push(
@@ -293,4 +312,35 @@ export function firstSafeOrder(planned) {
   if (!planned.length) return null;
   // Never mix a close and a subsequent open in the same send for one symbol.
   return planned[0];
+}
+
+export function sameTickOrders(planned) {
+  if (!planned.length) return [];
+  // A flip still closes first; opens wait until the next tick after the book is flat.
+  if (planned[0].reduceOnly && planned.some((o) => !o.reduceOnly)) {
+    return planned.filter((o) => o.reduceOnly);
+  }
+  return planned;
+}
+
+export function touchLimitPrice({ side, bid, ask, mark, instrument }) {
+  const raw = side === "buy" ? toNumber(bid) || toNumber(mark) : toNumber(ask) || toNumber(mark);
+  return roundHyperliquidPrice(raw, instrument?.price_increment || "0.01");
+}
+
+export function decorateEntryIntent(intent, market, instrument) {
+  if (intent.reduceOnly || intent.urgent || intent.protective) {
+    return { ...intent, type: intent.type || "market" };
+  }
+  return {
+    ...intent,
+    type: "limit",
+    limitPrice: touchLimitPrice({
+      side: intent.side,
+      bid: market?.bid,
+      ask: market?.ask,
+      mark: market?.mark,
+      instrument,
+    }),
+  };
 }

@@ -16,11 +16,12 @@ node/bot.mjs            24/7 loop, CLI (--dry-run, --once, --help)
 node/api.mjs            predicted.gg REST client
 node/http.mjs           429/503 Retry-After + exponential backoff
 node/market.mjs         Hyperliquid candles/funding with quote-history fallback
-node/strategy.mjs       momentum, exhaustion fade, turnover deadband, vol-scaled gross
+node/strategy.mjs       closed-candle 4h/12h/24h momentum, hysteresis, 2-name book
 node/risk.mjs           daily loss, peak drawdown, margin, hard gross cap
 node/profit-lock.mjs    UTC-day trailing profit lock
-node/pending.mjs        open-order guard and cancel-before-flatten
-node/orders.mjs         mf1 tags, 20% equity chunks, reduce-only closes
+node/pending.mjs        open-order guard; ignores bind orders and protective stops
+node/orders.mjs         mf1 tags, 20% equity chunks, touch limits, reduce-only closes
+node/stops.mjs          venue GTC protective stops sized to a ~1.5% portfolio loss
 node/instruments.mjs    perp-only allowlist
 node/state.mjs          persisted .solstice-state.json
 main.ts                 sandbox helper: copy PREDICTED.json → /output
@@ -55,22 +56,27 @@ Every live order is tagged `client_order_id = mf1.<RACE_COMMIT8>.<monotonic_seq>
 
 Leverage and order caps:
 
-- Bounty leverage cap 5.0x; strategy target gross ≤ 3.8x; hard safety cap 4.0x
-- Opening/adding orders are split into chunks of ≤ 20% of equity (`maxOrderFrac = 0.20`), quantized to `qty_increment` / `min_qty`, ignoring dust below $250
+- Bounty leverage cap 5.0x; strategy target gross 2.5x (3.0x when conviction is high); hard safety cap 4.0x
+- Opening/adding orders are split into chunks of ≤ 20% of equity (`maxOrderFrac = 0.20`) and sent in the same tick, quantized to `qty_increment` / `min_qty`, ignoring dust below $1,000 except when fully closing a position
 - Trims, closes, and emergency flattens are reduce-only: quantity is capped at the open position and the venue body sets `position_effect: "close"` (predicted.gg rejects unknown fields such as `reduce_only`)
-- Symbols with accepted or partially filled orders are skipped; halt/flatten cancels open orders first
+- Symbols with accepted or partially filled strategy orders are skipped; halt/flatten cancels open perp orders first and never cancels the `BTC-USD` bind order
+- Each open position keeps one resting GTC protective `stop` so a full stop-out is about a 1.5% equity loss; stops are tagged `mf1.<commit8>.<n>` and do not block trading
 
 ## Strategy
 
 Market data comes from Hyperliquid's public `info` API (`metaAndAssetCtxs`, 15m and 1h `candleSnapshot`) for BTC, ETH, SOL, XRP, HYPE, NEAR, and ZEC. predicted.gg currently serves no `/v1/quotes` route; the client still accepts predicted quote payloads if they appear, and otherwise falls back to rolling marks stored in state.
 
-For each perp the signal engine computes 1h / 4h / 12h / 24h log returns, EMA(8) vs EMA(21) slope on 1h candles, and realized hourly volatility.
+For each perp the signal engine computes momentum on **closed** 1h candles only: 4h / 12h / 24h log returns, EMA(8) vs EMA(21) slope, and realized hourly volatility. The still-forming hour is ignored so a 60-second poll cannot flip the book.
 
-- **Trend core:** aligned 1h + 4h + 12h momentum, normalized by realized vol
-- **Exhaustion / funding fade:** a 24h move beyond ±9% combined with a 1h reversal or crowded funding flips the name to a counter-trend fade
-- **Book:** top 2–3 names, long, short, or mixed, inverse-vol weighted, each name capped at 1.60x equity
-- **Gross:** base 3.4x, up to 3.8x when conviction is high and vol is calm, scaled down toward a 4.5% target daily vol
-- **Turnover:** an existing position is left alone unless target notional differs by more than 20% of equity, the direction flips, or the name leaves the top set
+- **Trend core:** aligned 4h + 12h + 24h momentum, normalized by realized vol
+- **Exhaustion / funding fade:** a 24h move beyond ±9% combined with a closed-bar 1h reversal or crowded funding flips the name to a counter-trend fade
+- **Book:** at most 2 names, long, short, or mixed, inverse-vol weighted, each name capped at 2.0x equity
+- **Gross:** base 2.5x, up to 3.0x when conviction is high and vol is calm, scaled down toward a 4.5% target daily vol
+- **Cadence:** entries and rotations are evaluated at most every 60 minutes; risk checks still run every tick
+- **Hysteresis:** enter only above conviction 0.55; keep a held name while same-direction conviction stays ≥ 0.20; minimum hold is 2 hours unless a risk stop fires or conviction strongly reverses
+- **Turnover:** an existing position is left alone unless target notional differs by more than 35% of equity, the direction flips, or the name is rotated out
+- **Execution:** normal entries rest as GTC limit orders at the touch; if still unfilled after 5 minutes the bot falls back to market once. Urgent exits stay market
+- **Host gaps:** after more than 10 minutes between ticks the bot reconciles positions and orders from the venue and runs risk checks before any new entry
 
 ## UTC-day MPPM guards
 

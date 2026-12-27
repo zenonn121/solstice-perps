@@ -61,3 +61,16 @@ export function clamp(n, lo, hi) {
 export function nearlyEqual(a, b, eps = 1e-9) {
   return Math.abs(toNumber(a) - toNumber(b)) <= eps;
 }
+
+/** Hyperliquid perps: multiple of price_increment, and at most 5 significant figures unless whole. */
+export function roundHyperliquidPrice(price, increment = "0.01") {
+  const px = toNumber(price);
+  if (!(px > 0)) return 0;
+  const inc = toNumber(increment, 0.01) || 0.01;
+  let rounded = quantizeNearest(px, increment);
+  if (!(rounded > 0)) rounded = px;
+  if (Number.isInteger(rounded)) return rounded;
+  const sig = Number(rounded.toPrecision(5));
+  const stepped = quantizeNearest(sig, increment);
+  return stepped > 0 ? stepped : sig;
+}

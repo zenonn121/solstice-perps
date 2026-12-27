@@ -104,6 +104,7 @@ describe("pending-order guard and cancel-before-flatten", () => {
         calls.push("flatten");
         return { orders: [{ symbol: "BTC-PERP.HYPERLIQUID", reduceOnly: true }] };
       },
+      sleepImpl: async () => {},
     });
     assert.deepEqual(calls, ["cancel:ord_1", "refresh", "flatten"]);
     assert.equal(result.flattened, true);
@@ -111,17 +112,65 @@ describe("pending-order guard and cancel-before-flatten", () => {
 
   it("does not flatten if cancels are still pending", async () => {
     let flattened = false;
+    let refreshes = 0;
     const result = await cancelThenFlatten({
       orders: open,
       cancelOrder: async (id) => ({ id }),
-      refreshOrders: async () => open,
+      refreshOrders: async () => {
+        refreshes += 1;
+        return open;
+      },
       flatten: async () => {
         flattened = true;
       },
+      sleepImpl: async () => {},
     });
     assert.equal(flattened, false);
     assert.equal(result.flattened, false);
     assert.equal(result.reason, "pending_after_cancel");
+    assert.equal(refreshes, 3);
+  });
+
+  it("never treats the BTC-USD bind order as a pending strategy order", () => {
+    const orders = [
+      {
+        id: "bind",
+        symbol: "BTC-USD",
+        status: "accepted",
+        client_order_id: "mf1:7rpnhkebgsxktk5tjihbc7zvprhfwi2fsiltlbva",
+      },
+      { id: "ord_1", symbol: "BTC-PERP.HYPERLIQUID", status: "accepted", client_order_id: "mf1.abcd1234.1" },
+    ];
+    assert.equal(hasPending("BTC-USD", orders), false);
+    assert.equal(hasPending("BTC-PERP.HYPERLIQUID", orders), true);
+    const plan = planCancelBeforeFlatten(orders);
+    assert.deepEqual(plan.cancelIds, ["ord_1"]);
+  });
+
+  it("does not treat protective stops as pending strategy orders", () => {
+    const orders = [
+      {
+        id: "stp",
+        symbol: "ETH-PERP.HYPERLIQUID",
+        status: "accepted",
+        type: "stop",
+        client_order_id: "mf1.abcd1234.8",
+      },
+    ];
+    assert.equal(hasPending("ETH-PERP.HYPERLIQUID", orders), false);
+  });
+
+  it("ignores cancel_requested orders after flatten cancels", async () => {
+    const result = await cancelThenFlatten({
+      orders: open,
+      cancelOrder: async (id) => ({ id }),
+      refreshOrders: async () => [
+        { id: "ord_1", symbol: "BTC-PERP.HYPERLIQUID", status: "accepted", cancel_requested: true },
+      ],
+      flatten: async () => ({ orders: [] }),
+      sleepImpl: async () => {},
+    });
+    assert.equal(result.flattened, true);
   });
 });
 
