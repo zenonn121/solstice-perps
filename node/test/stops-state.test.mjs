@@ -72,6 +72,19 @@ describe("execution helpers and state compatibility", () => {
     );
     assert.equal(decorated.type, "limit");
     assert.equal(decorated.limitPrice, 1600.2);
+    const exit = decorateEntryIntent(
+      { symbol: "ETH-PERP.HYPERLIQUID", side: "sell", qty: 1, reduceOnly: true },
+      { bid: 1600, ask: 1600.2, mark: 1600.1 },
+      { price_increment: "0.1" },
+    );
+    assert.equal(exit.type, "limit");
+    const risk = decorateEntryIntent(
+      { symbol: "ETH-PERP.HYPERLIQUID", side: "sell", qty: 1, reduceOnly: true },
+      { bid: 1600, ask: 1600.2, mark: 1600.1 },
+      { price_increment: "0.1" },
+      { riskExit: true },
+    );
+    assert.equal(risk.type, "market");
   });
 
   it("loads an old state.json without the new cadence fields", () => {

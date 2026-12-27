@@ -24,6 +24,13 @@ export function emptyState() {
     protectiveStops: {},
     stopsUnsupported: false,
     stopsRejectLogged: false,
+    utcDayFeesBaseline: null,
+    feeBaselineDay: null,
+    utcDayFilledOpenNotional: 0,
+    workingOpens: {},
+    feeGuardTripped: false,
+    feeGuardLogged: false,
+    turnoverGuardLogged: false,
   };
 }
 
