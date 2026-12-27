@@ -1,6 +1,8 @@
 # Solstice Perps
 
-[![make.fun](https://make.fun/badge/predicted-perps-week-01.svg)](https://make.fun/bounty/predicted-perps-week-01)
+[![make.fun · predicted-perps-week-01](https://make.fun/badge/predicted-perps-week-01.svg)](https://make.fun/bounty/predicted-perps-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
+[![rank](https://make.fun/badge/predicted-perps-week-01/zenonn121/solstice-perps/rank.svg)](https://make.fun/bounty/predicted-perps-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
+[![reward](https://make.fun/badge/predicted-perps-week-01/zenonn121/solstice-perps/reward.svg)](https://make.fun/bounty/predicted-perps-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
 
 Solstice Perps is a live Node.js 22 crypto perpetuals bot for the make.fun bounty [predicted-perps-week-01](https://make.fun/bounty/predicted-perps-week-01). It trades the seven listed Hyperliquid USD perps on [predicted.gg](https://predicted.gg) and is built to maximize annualized MPPM (γ = 10) across UTC calendar-day splits.
 
