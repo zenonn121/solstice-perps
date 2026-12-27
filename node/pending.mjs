@@ -1,20 +1,55 @@
 /**
  * Pending-order guard: never double-send for a symbol that already has an
- * accepted or partially filled order. Flatten paths cancel first.
+ * accepted or partially filled strategy order. Flatten paths cancel first.
+ * Bind orders, non-perp symbols, and protective stops are ignored.
  */
+
+import { ALLOWED_PERPS } from "./config.mjs";
+import { isAllowedPerpSymbol, isSpotSymbol } from "./instruments.mjs";
+import { sleep } from "./http.mjs";
 
 export const OPEN_STATUSES = new Set(["accepted", "partially_filled", "open", "pending"]);
 
+export function isBindOrder(order) {
+  const cid = String(order?.client_order_id || "");
+  return cid.startsWith("mf1:");
+}
+
+export function isProtectiveStop(order) {
+  const type = String(order?.type || "").toLowerCase();
+  return type === "stop" || type === "stop_limit";
+}
+
+export function isNonPerpOrder(order) {
+  const symbol = order?.symbol;
+  if (!symbol) return true;
+  if (isSpotSymbol(symbol)) return true;
+  return !isAllowedPerpSymbol(symbol) && !ALLOWED_PERPS.includes(symbol);
+}
+
+export function isStrategyOrder(order) {
+  if (!order) return false;
+  if (isBindOrder(order)) return false;
+  if (isNonPerpOrder(order)) return false;
+  if (isProtectiveStop(order)) return false;
+  return true;
+}
+
 export function isOpenOrder(order) {
   if (!order) return false;
-  if (order.cancel_requested) return true;
   return OPEN_STATUSES.has(String(order.status || "").toLowerCase());
+}
+
+export function isOpenStrategyOrder(order) {
+  if (!isStrategyOrder(order)) return false;
+  if (order.cancel_requested) return false;
+  return isOpenOrder(order);
 }
 
 export function pendingBySymbol(orders) {
   const map = new Map();
   for (const order of orders || []) {
-    if (!isOpenOrder(order)) continue;
+    if (!isOpenStrategyOrder(order)) continue;
     const symbol = order.symbol;
     if (!symbol) continue;
     if (!map.has(symbol)) map.set(symbol, []);
@@ -46,8 +81,32 @@ export function openOrders(orders) {
   return (orders || []).filter(isOpenOrder);
 }
 
+export function openStrategyOrders(orders) {
+  return (orders || []).filter(isOpenStrategyOrder);
+}
+
+export function flattenCancelCandidates(orders) {
+  return (orders || []).filter((order) => {
+    if (!isOpenOrder(order)) return false;
+    if (order.cancel_requested) return false;
+    if (isBindOrder(order) || isNonPerpOrder(order)) return false;
+    return true;
+  });
+}
+
+async function refreshUntilClear({ refreshOrders, sleepImpl, attempts = 3, delayMs = 500 }) {
+  let remaining = [];
+  for (let i = 0; i < attempts; i += 1) {
+    remaining = flattenCancelCandidates(await refreshOrders());
+    if (!remaining.length) return [];
+    if (i < attempts - 1) await sleepImpl(delayMs);
+  }
+  return remaining;
+}
+
 /**
- * Cancel every open order, then run flatten. Used on risk halt / profit-lock flatten.
+ * Cancel strategy/protective perp orders, then flatten. Never cancels the bind order.
+ * Retries refreshOrders up to 3 times with 500ms delay; ignores cancel_requested.
  */
 export async function cancelThenFlatten({
   orders,
@@ -55,8 +114,11 @@ export async function cancelThenFlatten({
   refreshOrders,
   flatten,
   log = () => {},
+  sleepImpl = sleep,
+  retryDelayMs = 500,
+  retryAttempts = 3,
 } = {}) {
-  const pending = openOrders(orders);
+  const pending = flattenCancelCandidates(orders);
   const cancelled = [];
   for (const order of pending) {
     log(`cancel ${order.id} ${order.symbol} ${order.client_order_id || ""}`.trim());
@@ -69,7 +131,12 @@ export async function cancelThenFlatten({
   }
   let remaining = pending;
   if (refreshOrders) {
-    remaining = openOrders(await refreshOrders());
+    remaining = await refreshUntilClear({
+      refreshOrders,
+      sleepImpl,
+      attempts: retryAttempts,
+      delayMs: retryDelayMs,
+    });
   } else {
     remaining = [];
   }
@@ -91,8 +158,9 @@ export async function cancelThenFlatten({
 }
 
 export function planCancelBeforeFlatten(orders) {
+  const cancelIds = flattenCancelCandidates(orders).map((o) => o.id);
   return {
-    cancelIds: openOrders(orders).map((o) => o.id),
-    mustCancelFirst: openOrders(orders).length > 0,
+    cancelIds,
+    mustCancelFirst: cancelIds.length > 0,
   };
 }

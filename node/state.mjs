@@ -18,6 +18,12 @@ export function emptyState() {
     quoteHistory: {},
     lastTargets: {},
     lastCycleAt: null,
+    lastRebalanceAt: null,
+    symbolOpenedAt: {},
+    workingLimits: {},
+    protectiveStops: {},
+    stopsUnsupported: false,
+    stopsRejectLogged: false,
   };
 }
 

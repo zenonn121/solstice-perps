@@ -36,7 +36,8 @@ export function hourlyLogReturns(closes) {
 export function realizedHourlyVol(closes, lookback = 24) {
   const rets = hourlyLogReturns(closes).slice(-lookback);
   const vol = stdev(rets);
-  return vol > 1e-8 ? vol : 1e-8;
+  // Floor hourly vol so a perfectly smooth drift cannot explode conviction.
+  return Math.max(vol, 0.002);
 }
 
 export function horizonReturn(closes, hours) {
@@ -47,21 +48,27 @@ export function horizonReturn(closes, hours) {
 export function computeFeatures(market) {
   const closes1h = market?.closes1h ?? [];
   const closes15m = market?.closes15m ?? [];
-  const mark = toNumber(market?.mark) || closes1h.at(-1) || 0;
+  const lastClosed = closes1h.at(-1) || closes15m.at(-1) || 0;
+  const mark = toNumber(market?.mark) || lastClosed || 0;
   const r1h = closes1h.length >= 2 ? horizonReturn(closes1h, 1) : horizonReturn(closes15m, 4);
   const r4h = closes1h.length >= 5 ? horizonReturn(closes1h, 4) : 0;
   const r12h = closes1h.length >= 13 ? horizonReturn(closes1h, 12) : 0;
-  const r24h = Number.isFinite(market?.change24h) && market.change24h !== 0
-    ? Math.log(1 + toNumber(market.change24h))
-    : horizonReturn(closes1h, 24);
+  const r24h = closes1h.length >= 25
+    ? horizonReturn(closes1h, 24)
+    : Number.isFinite(market?.change24h) && market.change24h !== 0
+      ? Math.log(1 + toNumber(market.change24h))
+      : 0;
   const ema8 = ema(closes1h, 8);
   const ema21 = ema(closes1h, 21);
-  const emaFast = ema8.at(-1) ?? mark;
-  const emaSlow = ema21.at(-1) ?? mark;
+  const emaFast = ema8.at(-1) ?? lastClosed;
+  const emaSlow = ema21.at(-1) ?? lastClosed;
   const emaPrev = ema8.length >= 2 ? ema8.at(-2) : emaFast;
   const emaSlope = emaPrev ? (emaFast - emaPrev) / Math.abs(emaPrev) : 0;
   const emaTrend = emaSlow ? (emaFast - emaSlow) / Math.abs(emaSlow) : 0;
   const vol = realizedHourlyVol(closes1h.length >= 8 ? closes1h : closes15m, 24);
+  const change24h = closes1h.length >= 25
+    ? Math.expm1(r24h)
+    : toNumber(market?.change24h);
   return {
     symbol: market?.symbol,
     mark,
@@ -69,25 +76,25 @@ export function computeFeatures(market) {
     r4h,
     r12h,
     r24h,
-    change24h: toNumber(market?.change24h),
+    change24h,
     funding: toNumber(market?.funding),
     emaSlope,
     emaTrend,
     vol,
-    ready: closes1h.length >= 22 || closes15m.length >= 16,
+    ready: closes1h.length >= 25 || closes15m.length >= 16,
   };
 }
 
 export function trendScore(features) {
-  const { r1h, r4h, r12h, emaTrend, emaSlope, vol } = features;
-  const alignedLong = r1h > 0 && r4h > 0 && r12h > 0;
-  const alignedShort = r1h < 0 && r4h < 0 && r12h < 0;
-  const raw = 0.40 * r1h + 0.35 * r4h + 0.25 * r12h + 0.15 * emaTrend + 0.10 * emaSlope;
-  const denom = Math.max(vol * Math.sqrt(12), 1e-6);
+  const { r4h, r12h, r24h, emaTrend, emaSlope, vol } = features;
+  const alignedLong = r4h > 0 && r12h > 0 && r24h > 0;
+  const alignedShort = r4h < 0 && r12h < 0 && r24h < 0;
+  const raw = 0.40 * r4h + 0.35 * r12h + 0.25 * r24h + 0.12 * emaTrend + 0.08 * emaSlope;
+  const denom = Math.max(vol * Math.sqrt(24), 1e-6);
   let score = raw / denom;
   if (alignedLong) score += 0.35;
   if (alignedShort) score -= 0.35;
-  if (!alignedLong && !alignedShort) score *= 0.45;
+  if (!alignedLong && !alignedShort) score *= 0.40;
   return score;
 }
 
@@ -126,24 +133,100 @@ export function scoreSymbol(market) {
   };
 }
 
-export function rankSignals(markets, { minConviction = RISK.minConviction, topMin = RISK.topNamesMin, topMax = RISK.topNamesMax } = {}) {
+export function rankSignals(
+  markets,
+  {
+    minConviction = RISK.entryConviction,
+    topMax = RISK.topNamesMax,
+  } = {},
+) {
   const scored = ALLOWED_PERPS.map((symbol) => scoreSymbol({ symbol, ...(markets[symbol] || {}) }))
     .filter((row) => row.ready && row.mark > 0)
     .sort((a, b) => b.conviction - a.conviction);
 
-  const eligible = scored.filter((row) => row.conviction >= minConviction && row.direction !== 0);
-  let picked = eligible.slice(0, topMax);
-  if (picked.length === 1 && scored.length >= 2) {
-    const second = scored.find((row) => row.symbol !== picked[0].symbol && row.direction !== 0);
-    if (second) picked = [...picked, second];
+  const picked = scored
+    .filter((row) => row.conviction >= minConviction && row.direction !== 0)
+    .slice(0, topMax);
+  return { scored, picked };
+}
+
+export function heldDirection(qty) {
+  return sign(qty);
+}
+
+export function shouldRebalance(state, now = Date.now()) {
+  if (!state?.lastRebalanceAt) return true;
+  const last = Date.parse(state.lastRebalanceAt);
+  if (!Number.isFinite(last)) return true;
+  return now - last >= RISK.rebalanceIntervalMs;
+}
+
+export function holdAgeMs(state, symbol, now = Date.now()) {
+  const opened = state?.symbolOpenedAt?.[symbol];
+  if (!opened) return Infinity;
+  const ts = Date.parse(opened);
+  if (!Number.isFinite(ts)) return Infinity;
+  return now - ts;
+}
+
+export function applyHoldHysteresis({
+  scored,
+  picked,
+  positions,
+  state,
+  now = Date.now(),
+  riskStop = false,
+} = {}) {
+  const bySymbol = new Map((scored || []).map((row) => [row.symbol, row]));
+  const held = [];
+  for (const pos of positions || []) {
+    const qty = toNumber(pos.qty);
+    if (!qty || !ALLOWED_PERPS.includes(pos.symbol)) continue;
+    held.push({ symbol: pos.symbol, qty, direction: heldDirection(qty) });
   }
-  if (picked.length < topMin) {
-    for (const row of scored) {
-      if (picked.length >= topMin) break;
-      if (!picked.some((p) => p.symbol === row.symbol) && row.direction !== 0) picked.push(row);
+
+  const selected = [];
+  const selectedSet = new Set();
+
+  for (const pos of held) {
+    const row = bySymbol.get(pos.symbol);
+    const sameDir = row && row.direction === pos.direction;
+    const conviction = sameDir ? row.conviction : 0;
+    const reversed =
+      row &&
+      row.direction !== 0 &&
+      row.direction !== pos.direction &&
+      row.conviction >= RISK.reverseConviction;
+    const age = holdAgeMs(state, pos.symbol, now);
+    const minHoldActive = age < RISK.minHoldMs && !riskStop && !reversed;
+
+    if (riskStop) continue;
+    if (minHoldActive || (sameDir && conviction >= RISK.holdConviction)) {
+      const kept = row
+        ? { ...row, direction: pos.direction, score: pos.direction * Math.max(row.conviction, RISK.holdConviction) }
+        : {
+            symbol: pos.symbol,
+            direction: pos.direction,
+            conviction: RISK.holdConviction,
+            score: pos.direction * RISK.holdConviction,
+            vol: 0.01,
+            mark: toNumber(pos.mark_price),
+            mode: "hold",
+          };
+      selected.push(kept);
+      selectedSet.add(pos.symbol);
     }
   }
-  return { scored, picked };
+
+  for (const row of picked || []) {
+    if (selected.length >= RISK.topNamesMax) break;
+    if (selectedSet.has(row.symbol)) continue;
+    if (row.conviction < RISK.entryConviction) continue;
+    selected.push(row);
+    selectedSet.add(row.symbol);
+  }
+
+  return selected.slice(0, RISK.topNamesMax);
 }
 
 export function portfolioDailyVol(picked) {
@@ -179,7 +262,7 @@ export function allocateTargets({
     return { targets, gross: 0, leverage: 0, dailyVol: 0 };
   }
 
-  const convictionHigh = picked.every((p) => p.conviction >= 0.8) && picked.length >= 2;
+  const convictionHigh = picked.every((p) => p.conviction >= 0.8);
   const volCalm = portfolioDailyVol(picked) <= RISK.targetDailyVol * 1.05;
   const { gross, dailyVol } = targetGrossLeverage({ picked, convictionHigh, volCalm, grossCap });
 
@@ -198,7 +281,6 @@ export function allocateTargets({
     allocated += Math.abs(notional);
   }
 
-  // If caps reduced gross, keep the residual unallocated rather than concentrating.
   return {
     targets,
     gross: allocated,
@@ -224,7 +306,7 @@ export function applyTurnoverDeadband({
     const target = toNumber(targets?.[symbol]);
     const inTop = selected.has(symbol) && target !== 0;
     if (!inTop) {
-      next[symbol] = 0;
+      next[symbol] = current !== 0 && !selected.has(symbol) ? 0 : 0;
       continue;
     }
     if (current === 0) {
@@ -245,14 +327,7 @@ export function applyTurnoverDeadband({
   return next;
 }
 
-export function buildStrategyTargets({
-  markets,
-  positions,
-  equity,
-  grossCap,
-} = {}) {
-  const { scored, picked } = rankSignals(markets);
-  const allocation = allocateTargets({ picked, equity, grossCap });
+export function currentNotionalsFrom(positions, markets) {
   const currentNotionals = {};
   for (const symbol of ALLOWED_PERPS) {
     const pos = (positions || []).find((p) => p.symbol === symbol);
@@ -260,6 +335,43 @@ export function buildStrategyTargets({
     const qty = toNumber(pos?.qty);
     currentNotionals[symbol] = qty * mark;
   }
+  return currentNotionals;
+}
+
+export function buildStrategyTargets({
+  markets,
+  positions,
+  equity,
+  grossCap,
+  state,
+  now = Date.now(),
+  riskStop = false,
+  allowRebalance = true,
+} = {}) {
+  const { scored, picked: ranked } = rankSignals(markets);
+  const currentNotionals = currentNotionalsFrom(positions, markets);
+
+  if (!allowRebalance && !riskStop) {
+    return {
+      scored,
+      picked: ranked,
+      allocation: { targets: { ...currentNotionals }, gross: 0, leverage: 0, dailyVol: 0 },
+      currentNotionals,
+      targets: { ...currentNotionals },
+      topSet: new Set(Object.keys(currentNotionals).filter((s) => currentNotionals[s])),
+      rebalanced: false,
+    };
+  }
+
+  const picked = applyHoldHysteresis({
+    scored,
+    picked: ranked,
+    positions,
+    state,
+    now,
+    riskStop,
+  });
+  const allocation = allocateTargets({ picked, equity, grossCap });
   const topSet = new Set(picked.map((p) => p.symbol));
   const targets = applyTurnoverDeadband({
     currentNotionals,
@@ -267,5 +379,5 @@ export function buildStrategyTargets({
     equity,
     topSet,
   });
-  return { scored, picked, allocation, currentNotionals, targets, topSet };
+  return { scored, picked, allocation, currentNotionals, targets, topSet, rebalanced: true };
 }
