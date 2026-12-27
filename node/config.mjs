@@ -81,6 +81,10 @@ export const RISK = Object.freeze({
   protectiveStopLossFrac: 0.015,
   stopUpdateFrac: 0.003,
   stopSizeChangeFrac: 0.05,
+  feeBudgetFrac: 0.002,
+  dailyTurnoverCap: 4.0,
+  maxEntryReposts: 3,
+  maxExitReposts: 2,
 });
 
 export function readApiUrl(env = process.env) {

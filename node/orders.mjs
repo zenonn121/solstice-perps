@@ -328,13 +328,17 @@ export function touchLimitPrice({ side, bid, ask, mark, instrument }) {
   return roundHyperliquidPrice(raw, instrument?.price_increment || "0.01");
 }
 
-export function decorateEntryIntent(intent, market, instrument) {
-  if (intent.reduceOnly || intent.urgent || intent.protective) {
-    return { ...intent, type: intent.type || "market" };
+export function decorateEntryIntent(intent, market, instrument, { riskExit = false } = {}) {
+  if (intent.protective || intent.stopPrice) {
+    return { ...intent, type: "stop" };
+  }
+  if (riskExit || intent.riskExit) {
+    return { ...intent, type: "market", urgent: true, riskExit: true };
   }
   return {
     ...intent,
     type: "limit",
+    urgent: false,
     limitPrice: touchLimitPrice({
       side: intent.side,
       bid: market?.bid,
@@ -343,4 +347,22 @@ export function decorateEntryIntent(intent, market, instrument) {
       instrument,
     }),
   };
+}
+
+export function remainingNeededQty({ currentQty, targetNotional, price, reduceOnly }) {
+  const px = toNumber(price);
+  if (!(px > 0)) return 0;
+  const held = toNumber(currentQty);
+  const targetQty = toNumber(targetNotional) / px;
+  if (reduceOnly) {
+    if (held === 0) return 0;
+    if (Math.sign(held) === Math.sign(targetQty) && Math.abs(targetQty) < Math.abs(held)) {
+      return Math.abs(held) - Math.abs(targetQty);
+    }
+    if (targetQty === 0 || Math.sign(held) !== Math.sign(targetQty)) return Math.abs(held);
+    return 0;
+  }
+  if (held === 0) return Math.abs(targetQty);
+  if (Math.sign(held) !== Math.sign(targetQty) && targetQty !== 0) return Math.abs(targetQty);
+  return Math.max(0, Math.abs(targetQty) - Math.abs(held));
 }

@@ -33,6 +33,21 @@ import {
   toVenueOrder,
 } from "./orders.mjs";
 import {
+  applyFilledOpen,
+  dropWorkingOpen,
+  evaluateFeeGuards,
+  trackWorkingOpen,
+  wouldExceedTurnover,
+} from "./fees.mjs";
+import {
+  chunkRepostQty,
+  isWorkingLimit,
+  nextRepostAction,
+  remainingOrderQty,
+  shouldCancelInsteadOfRepost,
+  workingLimitAgeMs,
+} from "./execution.mjs";
+import {
   cancelThenFlatten,
   filterSendable,
   isProtectiveStop,
@@ -125,6 +140,7 @@ async function loadAccountState(api, dryRun) {
         cash: "100000",
         maintenance_requirement: "0",
         buying_power: "100000",
+        fees_total: "0",
       },
       positions: [],
       orders: [],
@@ -256,51 +272,191 @@ async function syncProtectiveStops({
   return placed;
 }
 
-async function maybeFallbackLimits({
+async function lookupOrder(api, order) {
+  if (!api || !order) return order;
+  try {
+    const found = await api.listOrders({
+      status: "all",
+      clientOrderId: order.client_order_id,
+      symbol: order.symbol,
+    });
+    return found[0] || order;
+  } catch {
+    return order;
+  }
+}
+
+async function reconcileWorkingOpens({ api, state, orders, dryRun }) {
+  if (!state.workingOpens) state.workingOpens = {};
+  const openByKey = new Map();
+  for (const order of orders || []) {
+    if (order.client_order_id) openByKey.set(order.client_order_id, order);
+    if (order.id) openByKey.set(order.id, order);
+  }
+  for (const [key, row] of Object.entries(state.workingOpens)) {
+    const live = openByKey.get(key) || openByKey.get(row.id) || openByKey.get(row.clientOrderId);
+    if (live) {
+      applyFilledOpen(state, key, live.filled_qty, live.avg_fill_price || live.limit_price || row.price);
+      continue;
+    }
+    if (dryRun || !api) {
+      dropWorkingOpen(state, key);
+      continue;
+    }
+    const closed = await lookupOrder(api, { client_order_id: row.clientOrderId, symbol: row.symbol });
+    if (closed && toNumber(closed.filled_qty) > 0) {
+      applyFilledOpen(state, key, closed.filled_qty, closed.avg_fill_price || row.price);
+    }
+    dropWorkingOpen(state, key);
+  }
+}
+
+async function cancelOrderSafe({ api, order, dryRun }) {
+  if (!order?.id) return;
+  log(`cancel ${order.id} ${order.symbol} ${order.client_order_id || ""}`.trim());
+  if (dryRun || !api) return;
+  try {
+    await api.cancelOrder(order.id);
+  } catch (err) {
+    log(`cancel failed ${order.id}: ${err.message}`);
+  }
+}
+
+async function cancelWorkingEntries({ api, state, orders, dryRun }) {
+  const cancelled = [];
+  for (const order of orders || []) {
+    if (!isWorkingLimit(order)) continue;
+    if (order.position_effect === "close") continue;
+    await cancelOrderSafe({ api, order, dryRun });
+    cancelled.push(order);
+    dropWorkingOpen(state, order.client_order_id || order.id);
+  }
+  if (state.workingLimits) {
+    for (const [symbol, work] of Object.entries(state.workingLimits)) {
+      if (work.kind === "entry") delete state.workingLimits[symbol];
+    }
+  }
+  return cancelled;
+}
+
+async function cancelPassiveExits({ api, state, orders, dryRun }) {
+  for (const order of orders || []) {
+    if (!isWorkingLimit(order)) continue;
+    if (order.position_effect !== "close") continue;
+    await cancelOrderSafe({ api, order, dryRun });
+  }
+  if (state.workingLimits) {
+    for (const [symbol, work] of Object.entries(state.workingLimits)) {
+      if (work.kind === "exit") delete state.workingLimits[symbol];
+    }
+  }
+}
+
+async function manageWorkingLimits({
   api,
   state,
   orders,
+  positions,
   markets,
   catalog,
   commit8,
   dryRun,
   now,
+  equity,
+  targets,
+  feeGuard,
+  haltNewEntries,
+  riskAction,
 }) {
   const placed = [];
   if (!state.workingLimits) state.workingLimits = {};
-  const nowMs = now.getTime();
-  for (const [symbol, work] of Object.entries(state.workingLimits)) {
-    const placedAt = Date.parse(work.placedAt);
-    if (!Number.isFinite(placedAt) || nowMs - placedAt < RISK.limitFallbackMs) continue;
-    if (work.fallbackUsed) {
-      delete state.workingLimits[symbol];
-      continue;
-    }
-    const open = (orders || []).filter(
-      (o) => o.symbol === symbol && !isProtectiveStop(o) && (o.status === "accepted" || o.status === "partially_filled"),
-    );
+  const qtyMap = currentQtyMap(positions);
+
+  for (const [symbol, work] of Object.entries({ ...state.workingLimits })) {
+    const open = (orders || []).filter((o) => o.symbol === symbol && isWorkingLimit(o));
     if (!open.length) {
       delete state.workingLimits[symbol];
       continue;
     }
+    const ageMs = workingLimitAgeMs(work, now);
+    const action = nextRepostAction({ kind: work.kind, reposts: work.reposts || 0, ageMs });
+    if (action === "wait") continue;
+
+    const cancelInstead = shouldCancelInsteadOfRepost({
+      kind: work.kind,
+      feeGuard,
+      haltNewEntries,
+      riskAction,
+    });
+
     for (const order of open) {
-      log(`limit unfilled after 5m, cancel ${order.id} ${symbol}`);
-      if (!dryRun && api) await api.cancelOrder(order.id);
+      await cancelOrderSafe({ api, order, dryRun });
+      dropWorkingOpen(state, order.client_order_id || order.id);
     }
-    const remainingQty = open.reduce((s, o) => s + Math.max(0, toNumber(o.qty) - toNumber(o.filled_qty)), 0);
-    if (remainingQty > 0) {
-      const side = open[0].side;
-      const intent = {
-        symbol,
-        side,
-        qty: remainingQty,
-        type: "market",
-        reduceOnly: open[0].position_effect === "close",
-        urgent: true,
-      };
-      placed.push(await submitIntent({ api, intent, state, commit8, catalog, dryRun }));
+
+    if (cancelInstead || action === "cancel") {
+      delete state.workingLimits[symbol];
+      continue;
     }
-    state.workingLimits[symbol] = { ...work, fallbackUsed: true, placedAt: now.toISOString() };
+
+    const remainingQty = open.reduce((s, o) => s + remainingOrderQty(o), 0);
+    const inst = catalog.get(symbol);
+    const market = markets[symbol] || {};
+    const price = market.mark || toNumber(open[0].limit_price);
+    const reduceOnly = work.kind === "exit";
+    const chunks = chunkRepostQty({
+      symbol,
+      side: open[0].side,
+      remainingQty,
+      currentQty: qtyMap[symbol],
+      targetNotional: targets?.[symbol] ?? work.targetNotional ?? 0,
+      price,
+      equity,
+      instrument: inst,
+      reduceOnly,
+    });
+
+    if (!chunks.length) {
+      delete state.workingLimits[symbol];
+      continue;
+    }
+
+    if (action === "market") {
+      for (const chunk of chunks) {
+        placed.push(
+          await submitIntent({
+            api,
+            intent: { ...chunk, type: "market", urgent: true, reduceOnly: true },
+            state,
+            commit8,
+            catalog,
+            dryRun,
+          }),
+        );
+      }
+      delete state.workingLimits[symbol];
+      continue;
+    }
+
+    for (const chunk of chunks) {
+      const intent = decorateEntryIntent(chunk, market, inst);
+      const result = await submitIntent({ api, intent, state, commit8, catalog, dryRun });
+      placed.push(result);
+      if (!reduceOnly) {
+        trackWorkingOpen(state, {
+          clientOrderId: result?.order?.client_order_id || intent.client_order_id,
+          id: result?.order?.id,
+          symbol,
+          qty: chunk.qty,
+          price: intent.limitPrice || price,
+        });
+      }
+    }
+    state.workingLimits[symbol] = {
+      ...work,
+      placedAt: now.toISOString(),
+      reposts: (work.reposts || 0) + 1,
+    };
   }
   return placed;
 }
@@ -343,13 +499,29 @@ export async function runCycle({
   const marks = marksFrom(markets, positions);
   const equity = toNumber(account.equity);
   const risk = evaluateRisk({ state, account, positions, marks, now });
+  await reconcileWorkingOpens({ api, state, orders, dryRun });
+  const fees = evaluateFeeGuards(state, account, equity, orders);
 
   log(
     `equity=${equity.toFixed(2)} gross=${grossExposure(positions, marks).toFixed(2)} ` +
-      `day=${state.utcDay} lock=${state.dayLockState} action=${risk.action} cap=${risk.grossCap}`,
+      `day=${state.utcDay} lock=${state.dayLockState} action=${risk.action} cap=${risk.grossCap} ` +
+      `fees=${fees.todayFees.toFixed(2)} feeGuard=${fees.feeGuard} turnover=${fees.turnover.toFixed(2)}`,
   );
+  if (fees.feeGuard && !state.feeGuardLogged) {
+    log(`fee guard tripped: today's fees ${fees.todayFees.toFixed(2)} reached 0.20% of opening equity`);
+    state.feeGuardLogged = true;
+  }
+  if (fees.turnoverGuard && !state.turnoverGuardLogged) {
+    log(`turnover guard tripped: opening notional ${fees.turnover.toFixed(2)} reached 4x equity`);
+    state.turnoverGuardLogged = true;
+  }
 
   const placed = [];
+
+  if (fees.feeGuard) {
+    await cancelWorkingEntries({ api, state, orders, dryRun });
+    orders = dryRun || !api ? orders.filter((o) => o.position_effect === "close" || isProtectiveStop(o)) : await api.listOrders({ status: "open" });
+  }
 
   if (risk.flatten) {
     const result = await cancelThenFlatten({
@@ -376,20 +548,14 @@ export async function runCycle({
     return { risk, markets, placed: result.flattenResult?.orders ?? [], flatten: result };
   }
 
-  placed.push(
-    ...(await maybeFallbackLimits({
-      api,
-      state,
-      orders,
-      markets,
-      catalog,
-      commit8,
-      dryRun,
-      now,
-    })),
-  );
+  const riskExit = risk.action === "delever" || risk.action === "trim";
+  if (riskExit) {
+    await cancelWorkingEntries({ api, state, orders, dryRun });
+    await cancelPassiveExits({ api, state, orders, dryRun });
+    orders = dryRun || !api ? [] : await api.listOrders({ status: "open" });
+  }
 
-  const allowRebalance = shouldRebalance(state, now.getTime()) || risk.action === "delever" || risk.action === "trim";
+  const allowRebalance = shouldRebalance(state, now.getTime()) || riskExit;
   const strategy = buildStrategyTargets({
     markets,
     positions,
@@ -409,7 +575,7 @@ export async function runCycle({
     targets = Object.fromEntries(ALLOWED_PERPS.map((s) => [s, 0]));
   }
   if (!allowRebalance) {
-    targets = { ...strategy.currentNotionals };
+    targets = { ...(state.lastTargets && Object.keys(state.lastTargets).length ? state.lastTargets : strategy.currentNotionals) };
   }
 
   const qtyMap = currentQtyMap(positions);
@@ -428,10 +594,33 @@ export async function runCycle({
         instrument: inst,
       });
       const batch = sameTickOrders(ordersForSymbol).map((intent) =>
-        decorateEntryIntent(intent, markets[symbol], inst),
+        decorateEntryIntent(intent, markets[symbol], inst, { riskExit }),
       );
       planned.push(...batch);
     }
+  }
+
+  placed.push(
+    ...(await manageWorkingLimits({
+      api,
+      state,
+      orders,
+      positions,
+      markets,
+      catalog,
+      commit8,
+      dryRun,
+      now,
+      equity,
+      targets,
+      feeGuard: fees.feeGuard,
+      haltNewEntries: risk.haltNewEntries,
+      riskAction: risk.action,
+    })),
+  );
+  if (!dryRun && api) {
+    orders = await api.listOrders({ status: "open" });
+    positions = await api.listPositions();
   }
 
   const liveOpen = openStrategyOrders(orders);
@@ -446,22 +635,38 @@ export async function runCycle({
   }
 
   for (const intent of send) {
-    if (intent.reduceOnly !== true && risk.haltNewEntries) continue;
+    if (intent.reduceOnly !== true && (risk.haltNewEntries || fees.blockOpens)) continue;
     if (!intent.reduceOnly) {
       const notional = Math.abs(intent.qty * (markets[intent.symbol]?.mark || 0));
       if (notional > equity * RISK.venueOpenOrderFrac) {
         log(`refusing oversized open ${intent.symbol} notional=${notional.toFixed(2)}`);
         continue;
       }
+      if (wouldExceedTurnover(state, equity, notional, orders)) {
+        log(`turnover cap blocks open ${intent.symbol} notional=${notional.toFixed(2)}`);
+        continue;
+      }
     }
     const result = await submitIntent({ api, intent, state, commit8, catalog, dryRun });
     placed.push(result);
-    if (!intent.reduceOnly && intent.type === "limit") {
+    if (intent.type === "limit") {
       if (!state.workingLimits) state.workingLimits = {};
+      const prev = state.workingLimits[intent.symbol];
       state.workingLimits[intent.symbol] = {
-        placedAt: now.toISOString(),
-        fallbackUsed: false,
+        kind: intent.reduceOnly ? "exit" : "entry",
+        placedAt: prev?.placedAt || now.toISOString(),
+        reposts: prev?.reposts || 0,
+        targetNotional: targets[intent.symbol] || 0,
       };
+    }
+    if (!intent.reduceOnly) {
+      trackWorkingOpen(state, {
+        clientOrderId: result?.order?.client_order_id,
+        id: result?.order?.id,
+        symbol: intent.symbol,
+        qty: intent.qty,
+        price: intent.limitPrice || markets[intent.symbol]?.mark,
+      });
     }
     rememberOpen(state, intent.symbol, now, qtyMap[intent.symbol], targets[intent.symbol] || 0);
   }

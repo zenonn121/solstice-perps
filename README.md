@@ -75,7 +75,8 @@ For each perp the signal engine computes momentum on **closed** 1h candles only:
 - **Cadence:** entries and rotations are evaluated at most every 60 minutes; risk checks still run every tick
 - **Hysteresis:** enter only above conviction 0.55; keep a held name while same-direction conviction stays ≥ 0.20; minimum hold is 2 hours unless a risk stop fires or conviction strongly reverses
 - **Turnover:** an existing position is left alone unless target notional differs by more than 35% of equity, the direction flips, or the name is rotated out
-- **Execution:** normal entries rest as GTC limit orders at the touch; if still unfilled after 5 minutes the bot falls back to market once. Urgent exits stay market
+- **Execution:** entries never go to market. Unfilled entry limits are cancelled after 5 minutes and reposted at the current touch, at most 3 times, then left for the next hourly rebalance. Routine strategy exits start as passive reduce-only limits, repost up to 2 times, then finish at market. Risk exits stay market
+- **Fee guard:** once today's `fees_total` increase reaches 0.20% of UTC-day opening equity, new opens are blocked and working entry limits are cancelled. Opening turnover is also capped at 4x equity per UTC day, counting only filled or still-working opens
 - **Host gaps:** after more than 10 minutes between ticks the bot reconciles positions and orders from the venue and runs risk checks before any new entry
 
 ## UTC-day MPPM guards
