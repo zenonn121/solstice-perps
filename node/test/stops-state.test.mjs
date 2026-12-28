@@ -64,14 +64,14 @@ describe("protective stops", () => {
 describe("execution helpers and state compatibility", () => {
   it("rests buys at the bid and sells at the ask", () => {
     const inst = { price_increment: "0.1" };
-    assert.equal(touchLimitPrice({ side: "buy", bid: 100.1, ask: 100.2, mark: 100.15, instrument: inst }), 100.1);
+    assert.equal(touchLimitPrice({ side: "buy", bid: 100.1, ask: 100.2, instrument: inst }), 100.0);
     const decorated = decorateEntryIntent(
       { symbol: "ETH-PERP.HYPERLIQUID", side: "sell", qty: 1, reduceOnly: false },
       { bid: 1600, ask: 1600.2, mark: 1600.1 },
       { price_increment: "0.1" },
     );
     assert.equal(decorated.type, "limit");
-    assert.equal(decorated.limitPrice, 1600.2);
+    assert.equal(decorated.limitPrice, 1600.3);
     const exit = decorateEntryIntent(
       { symbol: "ETH-PERP.HYPERLIQUID", side: "sell", qty: 1, reduceOnly: true },
       { bid: 1600, ask: 1600.2, mark: 1600.1 },

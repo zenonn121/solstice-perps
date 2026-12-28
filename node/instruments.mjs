@@ -1,4 +1,4 @@
-import { ALLOWED_PERPS, FALLBACK_QTY_INCREMENT } from "./config.mjs";
+import { ALLOWED_PERPS, FALLBACK_PRICE_INCREMENT, FALLBACK_QTY_INCREMENT } from "./config.mjs";
 import { toNumber } from "./decimal.mjs";
 
 const ALLOWED = new Set(ALLOWED_PERPS);
@@ -56,7 +56,7 @@ export function normalizeInstrument(instrument) {
     venue: instrument.venue || "HYPERLIQUID",
     qty_increment: String(qtyIncrement),
     min_qty: String(minQty),
-    price_increment: String(instrument.price_increment || "0.01"),
+    price_increment: String(instrument.price_increment || FALLBACK_PRICE_INCREMENT[symbol] || "0.01"),
     multiplier: String(instrument.multiplier || "1"),
     tradable: instrument.tradable !== false,
     close_only: instrument.close_only === true,
@@ -74,7 +74,7 @@ export function fallbackCatalog() {
       venue: "HYPERLIQUID",
       qty_increment: FALLBACK_QTY_INCREMENT[symbol],
       min_qty: FALLBACK_QTY_INCREMENT[symbol],
-      price_increment: "0.01",
+      price_increment: FALLBACK_PRICE_INCREMENT[symbol],
       multiplier: "1",
       tradable: true,
       status: "active",

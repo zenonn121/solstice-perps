@@ -20,7 +20,7 @@ import {
   filterPerpUniverse,
   isAllowedPerpInstrument,
 } from "./instruments.mjs";
-import { loadMarketData } from "./market.mjs";
+import { loadMarketData, refreshBooks } from "./market.mjs";
 import { buildStrategyTargets, shouldRebalance } from "./strategy.mjs";
 import { evaluateRisk, enforceTargetGuards, grossExposure } from "./risk.mjs";
 import { loadState, saveState } from "./state.mjs";
@@ -40,6 +40,7 @@ import {
   wouldExceedTurnover,
 } from "./fees.mjs";
 import {
+  canReplaceAfterCancel,
   chunkRepostQty,
   isWorkingLimit,
   nextRepostAction,
@@ -312,13 +313,15 @@ async function reconcileWorkingOpens({ api, state, orders, dryRun }) {
 }
 
 async function cancelOrderSafe({ api, order, dryRun }) {
-  if (!order?.id) return;
+  if (!order?.id) return false;
   log(`cancel ${order.id} ${order.symbol} ${order.client_order_id || ""}`.trim());
-  if (dryRun || !api) return;
+  if (dryRun || !api) return true;
   try {
     await api.cancelOrder(order.id);
+    return true;
   } catch (err) {
     log(`cancel failed ${order.id}: ${err.message}`);
+    return false;
   }
 }
 
@@ -367,6 +370,7 @@ async function manageWorkingLimits({
   feeGuard,
   haltNewEntries,
   riskAction,
+  fetchImpl,
 }) {
   const placed = [];
   if (!state.workingLimits) state.workingLimits = {};
@@ -389,9 +393,15 @@ async function manageWorkingLimits({
       riskAction,
     });
 
+    let cancelledAll = true;
     for (const order of open) {
-      await cancelOrderSafe({ api, order, dryRun });
-      dropWorkingOpen(state, order.client_order_id || order.id);
+      const ok = await cancelOrderSafe({ api, order, dryRun });
+      if (!ok) cancelledAll = false;
+      else dropWorkingOpen(state, order.client_order_id || order.id);
+    }
+    if (!canReplaceAfterCancel(open.map(() => cancelledAll)) || !cancelledAll) {
+      log(`skip replacement ${symbol}: previous cancel failed`);
+      continue;
     }
 
     if (cancelInstead || action === "cancel") {
@@ -438,8 +448,15 @@ async function manageWorkingLimits({
       continue;
     }
 
+    const freshMarkets = await refreshBooks(markets, { fetchImpl });
+    Object.assign(markets, freshMarkets);
+    const fresh = markets[symbol] || market;
     for (const chunk of chunks) {
-      const intent = decorateEntryIntent(chunk, market, inst);
+      const intent = decorateEntryIntent(chunk, fresh, inst);
+      if (intent.skip || !(intent.limitPrice > 0)) {
+        log(`defer repost ${symbol}: ${intent.skipReason || "no passive price"}`);
+        continue;
+      }
       const result = await submitIntent({ api, intent, state, commit8, catalog, dryRun });
       placed.push(result);
       if (!reduceOnly) {
@@ -593,10 +610,7 @@ export async function runCycle({
         equity,
         instrument: inst,
       });
-      const batch = sameTickOrders(ordersForSymbol).map((intent) =>
-        decorateEntryIntent(intent, markets[symbol], inst, { riskExit }),
-      );
-      planned.push(...batch);
+      planned.push(...sameTickOrders(ordersForSymbol));
     }
   }
 
@@ -616,6 +630,7 @@ export async function runCycle({
       feeGuard: fees.feeGuard,
       haltNewEntries: risk.haltNewEntries,
       riskAction: risk.action,
+      fetchImpl,
     })),
   );
   if (!dryRun && api) {
@@ -623,8 +638,21 @@ export async function runCycle({
     positions = await api.listPositions();
   }
 
+  const freshMarkets = await refreshBooks(markets, { fetchImpl });
+  Object.assign(markets, freshMarkets);
+  const priced = [];
+  for (const intent of planned) {
+    const inst = catalog.get(intent.symbol);
+    const decorated = decorateEntryIntent(intent, markets[intent.symbol], inst, { riskExit });
+    if (decorated.skip) {
+      log(`defer ${intent.symbol} ${intent.side}: ${decorated.skipReason}`);
+      continue;
+    }
+    priced.push(decorated);
+  }
+
   const liveOpen = openStrategyOrders(orders);
-  const { send, skipped } = filterSendable(planned, liveOpen);
+  const { send, skipped } = filterSendable(priced, liveOpen);
   if (skipped.length) {
     log(`pending guard skipped ${[...new Set(skipped.map((s) => s.symbol))].join(", ")}`);
   }

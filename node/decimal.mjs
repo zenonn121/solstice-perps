@@ -62,6 +62,22 @@ export function nearlyEqual(a, b, eps = 1e-9) {
   return Math.abs(toNumber(a) - toNumber(b)) <= eps;
 }
 
+export function quantizeUp(qty, increment) {
+  const q = toNumber(qty);
+  const inc = toNumber(increment);
+  if (!(inc > 0) || !(q > 0)) return 0;
+  const steps = Math.ceil((q - inc * 1e-10) / inc);
+  const places = decimalPlaces(increment);
+  return Number((steps * inc).toFixed(places));
+}
+
+function fiveSigAway(price, side) {
+  if (!(price > 0) || Number.isInteger(price)) return price;
+  const sig = Number(price.toPrecision(5));
+  if (side === "buy") return sig <= price ? sig : Number((sig - Math.abs(sig) * 1e-5).toPrecision(5));
+  return sig >= price ? sig : Number((sig + Math.abs(sig) * 1e-5).toPrecision(5));
+}
+
 /** Hyperliquid perps: multiple of price_increment, and at most 5 significant figures unless whole. */
 export function roundHyperliquidPrice(price, increment = "0.01") {
   const px = toNumber(price);
@@ -73,4 +89,16 @@ export function roundHyperliquidPrice(price, increment = "0.01") {
   const sig = Number(rounded.toPrecision(5));
   const stepped = quantizeNearest(sig, increment);
   return stepped > 0 ? stepped : sig;
+}
+
+/** Round a passive limit away from crossing: buys down, sells up. */
+export function roundPassivePrice(price, increment = "0.01", side = "buy") {
+  const px = toNumber(price);
+  if (!(px > 0)) return 0;
+  const stepped = side === "sell" ? quantizeUp(px, increment) : quantizeDown(px, increment);
+  if (!(stepped > 0)) return 0;
+  if (Number.isInteger(stepped)) return stepped;
+  const sig = fiveSigAway(stepped, side);
+  const again = side === "sell" ? quantizeUp(sig, increment) : quantizeDown(sig, increment);
+  return again > 0 ? again : stepped;
 }
