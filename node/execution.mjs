@@ -81,3 +81,7 @@ export function chunkRepostQty({
 export function decoratePassive(intent, market, instrument) {
   return decorateEntryIntent(intent, market, instrument, { riskExit: false });
 }
+
+export function canReplaceAfterCancel(cancelResults) {
+  return Array.isArray(cancelResults) && cancelResults.length > 0 && cancelResults.every(Boolean);
+}

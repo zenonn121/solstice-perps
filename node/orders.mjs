@@ -6,6 +6,7 @@ import {
   quantizeDown,
   qtyToString,
   roundHyperliquidPrice,
+  roundPassivePrice,
   toNumber,
 } from "./decimal.mjs";
 
@@ -323,9 +324,24 @@ export function sameTickOrders(planned) {
   return planned;
 }
 
-export function touchLimitPrice({ side, bid, ask, mark, instrument }) {
-  const raw = side === "buy" ? toNumber(bid) || toNumber(mark) : toNumber(ask) || toNumber(mark);
-  return roundHyperliquidPrice(raw, instrument?.price_increment || "0.01");
+export function hasFreshBook(market) {
+  const bid = toNumber(market?.bid);
+  const ask = toNumber(market?.ask);
+  return Boolean(market?.bookFresh !== false && bid > 0 && ask > 0 && ask >= bid);
+}
+
+export function touchLimitPrice({ side, bid, ask, instrument, offsetTicks = 1 }) {
+  const bestBid = toNumber(bid);
+  const bestAsk = toNumber(ask);
+  if (!(bestBid > 0) || !(bestAsk > 0) || bestAsk < bestBid) return 0;
+  const increment = instrument?.price_increment || "0.01";
+  const tick = toNumber(increment, 0.01) || 0.01;
+  const raw = side === "buy" ? bestBid - offsetTicks * tick : bestAsk + offsetTicks * tick;
+  const rounded = roundPassivePrice(raw, increment, side);
+  if (!(rounded > 0)) return 0;
+  if (side === "buy" && rounded >= bestAsk) return 0;
+  if (side === "sell" && rounded <= bestBid) return 0;
+  return rounded;
 }
 
 export function decorateEntryIntent(intent, market, instrument, { riskExit = false } = {}) {
@@ -335,17 +351,23 @@ export function decorateEntryIntent(intent, market, instrument, { riskExit = fal
   if (riskExit || intent.riskExit) {
     return { ...intent, type: "market", urgent: true, riskExit: true };
   }
+  if (!hasFreshBook(market)) {
+    return { ...intent, type: "limit", skip: true, skipReason: "no_fresh_book" };
+  }
+  const limitPrice = touchLimitPrice({
+    side: intent.side,
+    bid: market.bid,
+    ask: market.ask,
+    instrument,
+  });
+  if (!(limitPrice > 0)) {
+    return { ...intent, type: "limit", skip: true, skipReason: "limit_would_cross" };
+  }
   return {
     ...intent,
     type: "limit",
     urgent: false,
-    limitPrice: touchLimitPrice({
-      side: intent.side,
-      bid: market?.bid,
-      ask: market?.ask,
-      mark: market?.mark,
-      instrument,
-    }),
+    limitPrice,
   };
 }
 

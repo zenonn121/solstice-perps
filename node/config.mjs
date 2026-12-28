@@ -40,6 +40,16 @@ export const FALLBACK_QTY_INCREMENT = Object.freeze({
   "ZEC-PERP.HYPERLIQUID": "0.01",
 });
 
+export const FALLBACK_PRICE_INCREMENT = Object.freeze({
+  "BTC-PERP.HYPERLIQUID": "1",
+  "ETH-PERP.HYPERLIQUID": "0.1",
+  "SOL-PERP.HYPERLIQUID": "0.001",
+  "XRP-PERP.HYPERLIQUID": "0.00001",
+  "HYPE-PERP.HYPERLIQUID": "0.001",
+  "NEAR-PERP.HYPERLIQUID": "0.0001",
+  "ZEC-PERP.HYPERLIQUID": "0.01",
+});
+
 export const RISK = Object.freeze({
   bountyLeverageCap: 5.0,
   targetGross: 2.5,

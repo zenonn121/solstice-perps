@@ -25,6 +25,8 @@ export function parseMetaAndAssetCtxs(payload) {
       base: name,
       mark,
       mid: toNumber(ctx.midPx, mark),
+      bid: toNumber(Array.isArray(ctx.impactPxs) ? ctx.impactPxs[0] : 0),
+      ask: toNumber(Array.isArray(ctx.impactPxs) ? ctx.impactPxs[1] : 0),
       oracle: toNumber(ctx.oraclePx, mark),
       prevDayPx: prev,
       change24h,
@@ -167,12 +169,15 @@ export function mergeMarketSnapshot({
     }
 
     const liveMark = mark || closes1h.at(-1) || 0;
+    const bookBid = pq?.bid || hl?.bid || 0;
+    const bookAsk = pq?.ask || hl?.ask || 0;
     markets[symbol] = {
       symbol,
       base: SYMBOL_TO_BASE[symbol],
       mark: liveMark,
-      bid: pq?.bid || hl?.mid || liveMark,
-      ask: pq?.ask || hl?.mid || liveMark,
+      bid: bookBid,
+      ask: bookAsk,
+      bookFresh: bookBid > 0 && bookAsk > 0 && bookAsk >= bookBid,
       funding: hl?.funding ?? 0,
       change24h: inferChange24h(closes1h, closes1h.at(-1) || liveMark) || hl?.change24h || 0,
       prevDayPx: hl?.prevDayPx || 0,
@@ -188,6 +193,46 @@ function inferChange24h(closes1h, mark) {
   if (!closes1h || closes1h.length < 25 || !(mark > 0)) return 0;
   const prev = closes1h[closes1h.length - 25];
   return prev > 0 ? mark / prev - 1 : 0;
+}
+
+export function parseL2Book(payload) {
+  const levels = payload?.levels;
+  if (!Array.isArray(levels) || levels.length < 2) return null;
+  const bid = toNumber(levels[0]?.[0]?.px);
+  const ask = toNumber(levels[1]?.[0]?.px);
+  if (!(bid > 0) || !(ask > 0) || ask < bid) return null;
+  return { bid, ask, time: toNumber(payload.time), source: "l2Book" };
+}
+
+export async function fetchHyperliquidBook(coin, { fetchImpl, sleepImpl } = {}) {
+  const payload = await hlPost({ type: "l2Book", coin }, { fetchImpl, sleepImpl });
+  return parseL2Book(payload);
+}
+
+export async function refreshBooks(markets, { fetchImpl, sleepImpl } = {}) {
+  const next = { ...markets };
+  await Promise.all(
+    Object.values(BASE_TO_SYMBOL).map(async (symbol) => {
+      const base = SYMBOL_TO_BASE[symbol];
+      try {
+        const book = await fetchHyperliquidBook(base, { fetchImpl, sleepImpl });
+        if (!book) {
+          next[symbol] = { ...(next[symbol] || { symbol }), bookFresh: false };
+          return;
+        }
+        next[symbol] = {
+          ...(next[symbol] || { symbol }),
+          bid: book.bid,
+          ask: book.ask,
+          bookFresh: true,
+          bookTime: book.time,
+        };
+      } catch {
+        next[symbol] = { ...(next[symbol] || { symbol }), bookFresh: false };
+      }
+    }),
+  );
+  return next;
 }
 
 export async function loadMarketData({ api, state, fetchImpl, sleepImpl, now = Date.now() } = {}) {
